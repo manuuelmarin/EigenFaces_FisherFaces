@@ -1,0 +1,2049 @@
+---
+title: "PCA Analysis"
+author: "Manuel Marín & Hugo Hernández"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc-location: left
+    toc-expand: true
+    toc-depth: 3
+    number_sections: true
+    code_folding: none
+    code_download: true
+    self_contained: true
+    smooth_scroll: true
+    df_print: paged
+    fig_width: 8
+    fig_height: 6
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Dependencies & Setup
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+```
+
+```{r, include=FALSE}
+library(magick)
+library("OpenImageR")
+library(plotly)
+library(parallelDist)
+library(knitr)
+library(ggplot2)
+```
+
+# Reading Data
+
+We first read all the images needed for this assignment. To this end, we
+first define a new function called process_image_to_vector. This
+function gets as an input an image and converts it into an array of
+numeric values representing the pixel colors. More precisely, the code
+separates the channels Red, Green and Blue, rearranges the pixels to
+keep the RGB structure and flattens into a single row vector. The
+transformation is mathematically defined as follows. let $N$ the total
+number of pixel in an image ($N=\text{height}\times\text{width}$), if we
+denote the color intensities of the pixel $k^{th}$ as a triplet
+($r_k, g_k, b_k$), the function maps the image matrix
+($\mathbf{I} \in \mathbb{R}^{height\times width\times3}$) to a vector
+$\mathbf{x} \in \mathbb{R}^{1 \times 3N}$, thus resulting in a vector:
+
+$\mathbf{x} = [r_1, g_1, b_1, r_2, g_2, b_2, \dots, r_N, g_N, b_N]$
+
+```{r}
+process_image_to_vector = function(file_path) {
+  img = readImage(file_path) # shape [height, width, 3]
+  
+  arr_num = as.numeric(img) ## for every channel goes from [1,1] to [n,1] and  [1,2] to [n,2] until [n,n]
+  n_pix = dim(img)[1] * dim(img)[2]
+  
+  R = arr_num[1:n_pix]
+  G = arr_num[(n_pix+1):(2*n_pix)]
+  B = arr_num[(2*n_pix+1):(3*n_pix)]
+
+  mat_rgb = cbind(R, G, B)
+  row_vec = matrix(as.vector(t(mat_rgb)), nrow = 1)
+  
+  return(row_vec)
+}
+
+```
+
+Here we can see that the function is working:
+
+```{r}
+my_image = process_image_to_vector("./Training/1AT.jpg") 
+dim(my_image)
+```
+
+Now we implement a simple function to get the labels. To this end we
+implement a function that gets the filename of a file without the
+extension and without the additional information. That is, if this
+function gets ./Training/1AT.jpg, must return 1.
+
+```{r}
+get_label= function(filename){
+  base = tools::file_path_sans_ext(basename(filename))  # "25FT"
+  match = regmatches(base, regexpr("^[0-9]+", base))    # "25"
+  return(as.numeric(match)) # 25
+}
+```
+
+Let's test the function works:
+
+```{r}
+label=get_label("./Training/1AT.jpg") 
+print(label)
+```
+
+As both function work as expected, let's employ them to get all the
+needed data for this assignment:
+
+```{r}
+
+# Get the list of all image files
+files = list.files(path = "./Training", pattern = "\\.jpg$", full.names = TRUE)
+
+# Process images to create the Data Matrix X
+list_of_vectors = lapply(files, process_image_to_vector)
+
+# Combine the list of rows into a single matrix
+X = do.call(rbind, list_of_vectors)
+
+# Process filenames to get Labels y
+labels = sapply(files, get_label, USE.NAMES = FALSE)
+
+# Inspect the dimensions
+cat("Dimensions of Data Matrix X:", dim(X), "\n")
+cat("Length of Label Vector :", length(labels), "\n")
+```
+
+# Part A
+
+## PCA
+
+### Computing PCA
+
+In order to correctly perform PCA, we first center the data. To this
+end, we leverage the function scale() with the parameter center to
+`TRUE`. With this, we ensure that the $X$ matrix has a mean of zero in
+every dimension.
+
+Once the data is centered, we compute the sample covariance matrix ($S$)
+to analyze the linear relationships between the pixels. In order to
+reduce the dimensionality, we can leverage that our data is centered and
+calculate $S$ as the product of its transpose and the matrix itself,
+normalized by the number of total observations minus one ($n-1$), which
+is formally defined as:
+
+$S = \frac{1}{n-1} \mathbf{X} \mathbf{X}^T$
+
+PCA is aimed at finding the direction, which are called principal
+components, that maximizes the variance of the data. Therefore, after
+this, we get the eigenvectors of this covariance matrix using the
+eigen() function. However as we compute these eigenvectors using the
+$n\times n$ covariance matrix, they do not represent the directions in
+the original space. Therefore, we need to multiply these egienvector by
+$X^T$, thus changing the base of them to get information of the original
+space. After this, we normalize each principal component to ensure all
+of them have unit length. To this end, we divide each vector by its
+Euclidean norm, to finally get an orthonormal basis composed by the
+vector $v_i$.
+
+Finally we compute how much variance every component explains. To this
+end, we divide the aech egivenvalue associated to an eigenvector by the
+sum of all the eigenvalues. The function returns a list with the mean
+vectors, the orthonormal basis of eigenvectors, the amount of variance
+explained by each eigenvector and the raw eigenvalues.
+
+```{r}
+pca = function(X){
+  mean_images = colMeans(X)
+  X_centered = scale(X, center=TRUE, scale=FALSE) ## We do no scale because we are using pixels and the brightness matters
+  #apply(X_centered,2,mean) ## We execute this to ensure that the means of the elements of the X matrix are around 0.
+  n = nrow(X_centered)
+  S = (1/(n-1))*tcrossprod(X_centered)
+  eigen_res = eigen(S) 
+  egien_values = eigen_res$values
+  eigen_vectors = eigen_res$vectors 
+  P_unnormalized = crossprod(X_centered, eigen_vectors)
+  P_normalized = apply(P_unnormalized, 2, function(p) p / sqrt(sum(p^2)))
+  dim(P_normalized)
+  relative_variance = egien_values/ sum(egien_values) ## To get the variance explained by every eigenvalue
+  return(list(mu= mean_images, P = as.matrix(P_normalized) , D = relative_variance, EigenValues = egien_values))
+}
+
+res_pca = pca (X)
+```
+
+### Checking PCA
+
+As we already have a basis composed by the eigenvectors, we now compute
+the projection of the original spaces in that space. However, before
+rotating the axes we need to center the images. That is why we
+previously use scale().
+
+```{r}
+X_pca = scale(X, center=TRUE, scale=FALSE) %*% res_pca$P
+```
+
+In order to see how well our principal components capture the
+information of the different images, we first reconstruct the image
+using the first component, which explains the most variance of all the
+computed components. To this end, we implement the function
+see_pc_contr. In this function, we first extract the specific
+eigenvector associated with the chosen component and its corresponding
+weight for the selected image. Then, we compute a reconstructed vector
+by adding the scaled contribution of the eigenvector to the mean vector.
+We calculate the scaled contribution by multiplying the weight of a
+specific image by the eigenvector and the formula is defined as follows:
+$$\mathbf{x}_{\text{rec}} = \boldsymbol{\mu} + X\_pca_{i,k} \cdot \mathbf{p}_k$$
+Where $\mathbf{x}_{\text{rec}}$ is The resulting reconstructed vector,
+$\boldsymbol{\mu}$ is the mean observation vector, $X\_pca_{i,k}$ is the
+weight of the $i$-th image corresponding to the $k$-th principal
+component, and $\mathbf{p}_k$ is the eigenvecto associated with the
+$k$-th principal componen. Then we just transform the flattened vector
+into a three-dimensional array (Height $\times$ Width $\times$ 3) and we
+plot it using plot(as.raster(<resulting_image>)).
+
+```{r}
+
+see_pc_contr = function(image_index, pc, mean_obs, P, X_pca, img_height = 200, img_width = 180) {
+  
+  p_vec = P[, pc]
+  weight = X_pca[image_index, pc]
+  
+  vec_rec = mean_obs + (weight * p_vec)
+
+  mat_rgb = matrix(vec_rec, ncol = 3, byrow = TRUE)
+
+  img_array = array(0, dim = c(img_height, img_width, 3))
+  img_array[,,1] = matrix(mat_rgb[,1], nrow = img_height, ncol = img_width) # R
+  img_array[,,2] = matrix(mat_rgb[,2], nrow = img_height, ncol = img_width) # G
+  img_array[,,3] = matrix(mat_rgb[,3], nrow = img_height, ncol = img_width) # B
+  
+  return(img_array)
+}
+
+img_pc1 = see_pc_contr(1, 1, res_pca$mu, res_pca$P, X_pca)
+plot(as.raster(img_pc1))
+```
+
+In the image reconstruction we can see that the image is blurry, which
+makes sense since we are only using one component. However, the subject
+is still discernible from the original image, suggesting we performed
+the PCA correctly. However, we also plot the projection of the two first
+components to better understand if our pca is correctly capturing the
+relationship. For this plot, we employ the plotly module because it
+allows us to interact with it, this making easier its interpretation.
+
+```{r}
+plot_pca_2d = function(X_pca, labels) {
+  df = data.frame(PC1 = X_pca[,1], PC2 = X_pca[,2], PC3 = X_pca[,3], ID = factor(labels))
+  
+  plot_ly(df, x = ~PC1, y = ~PC2, color = ~ID, 
+          text = ~paste("ID:", ID),
+          type = "scatter", mode = "markers") %>%
+    plotly::layout(title = "PCA Projection (PC1 vs PC2")
+}
+
+plot_pca_2d(X_pca, labels)
+```
+
+Based on the previous plot, we can determine that our principal
+components are capturing very well the dependencies between groups since
+most of the images with the same label are grouped together. However, we
+can observe some cases where some images with different labels are
+mixed. Therefore, we also create a $3D$ plot to see if the dependencies
+are better captured when using 3 components. For this function we also
+leverage the plotly module to interact with the plot:
+
+```{r}
+plot_pca_3d = function(X_pca, labels) {
+  df = data.frame(PC1 = X_pca[,1], PC2 = X_pca[,2], PC3 = X_pca[,3], ID = factor(labels))
+  
+  plot_ly(df, x = ~PC1, y = ~PC2, z = ~PC3, color = ~ID, 
+          text = ~paste("ID:", ID),
+          type = "scatter3d", mode = "markers") %>%
+    plotly::layout(title = "PCA Projection (PC1 vs PC2 vs PC3)")
+}
+
+plot_pca_3d(X_pca, labels)
+```
+
+In the previous plot we can see that almost all the points are clearly
+clustered according to their labels, forming distinct groups in the
+three-dimensional space. The inclusion of the third component helps to
+resolve some of the visual overlaps present in the $2D$ projection.
+
+## Classifier using PCA
+
+After we implement the PCA function, we must implement a classifier
+which performs the face recognition. The classifier internally performs
+PCA to reduce the dimensionality of the data and then uses a K-Nearest
+Neighbor (KNN) to classify new images based on their proximity to the
+training data in the reduced PCA space. This classifier returns the
+person's identifier if it is in the database and 0 otherwise.
+
+### Hyperparameters
+
+KNN has different hyperparameters that control its performance, which
+are the following for our specific case:
+
+-   K : This hyperparameter indicates the number of neighbors that the
+    algorithm takes into account for the majority voting process. A
+    small K makes the model very sensitive to the noise, while a large K
+    makes the decision boundaries more smooth. However if we would
+    include as neighbours as instances, the algorithm would classify all
+    the new images as the majority class.
+
+-   Distance: The hyperparameter determines the formula used to measure
+    the proximity between the different vectors in our PCA space.
+    Depending of the dataset and the problem, we can use different
+    formulas.
+
+-   Number of PCA Components: This hyperparameters determines how many
+    eigenvalues and eigenvectors the algorithm employs to represent the
+    data, affecting both computational speed and the performance of the
+    model.
+
+### Distances
+
+Regarding the distance hyperparameter, we are going to implement
+different metrics to measure the proximity between the different
+vectors. In order to get the best performance, we implement different
+distance metrics that can be used in the KNN algorithm. These metrics
+include Euclidean, Manhattan, Cosine and Mahalanobis distances. These
+metrics are defined as follows.
+
+#### Euclidean Distance
+
+The Euclidean distance is the most used metric when measuring the
+similarity between two vectors. For two vectors for a test image ($x$)
+and a training image ($y$) of length $k$ principal components the
+distance is defined as:
+
+$$d_{Euclidean}(\mathbf{x}, \mathbf{y}) = \sqrt{\sum_{i=1}^{k} (x_i - y_i)^2}$$
+
+This distance is simple and computationally efficient, but it treats all
+dimensions equally. In the context of our PCA this could reduce the
+KNN's performance because we do not normalize the eigenvectors in terms
+of variance, and the variance of the first components is going to be
+much larger than in the last ones. That is why we also evaluate other
+distances.
+
+#### Manhattan Distance
+
+The Manhattan distance directly calculates the sum of the absolute
+distances between the coordinates of the vector. For two vectors for a
+test image ($x$) and a training image ($y$) of length $k$ principal
+components the distance is defined as:
+
+$$d_{Manhattan}(\mathbf{x}, \mathbf{y}) = \sum_{i=1}^{k} |x_i - y_i|$$
+
+#### Cosine Distance
+
+This distance measures the cosine of the angle between two vectors
+rather than the absolute difference. It is based on the Cosine
+Similarity, since this distance is often express as 1 - Cosine
+Similarity. Therefore, let two vectors for a test image ($x$) and a
+training image ($y$) the distance is formally defined as:
+
+$$ d_{cosine}(\mathbf{x}, \mathbf{y})=1-\text{Similarity}(\mathbf{x}, \mathbf{y}) = 1- \cos(\theta) = 1- 
+\frac{\mathbf{x} \cdot \mathbf{y}}{\|\mathbf{x}\| \|\mathbf{y}\|}$$
+
+For face recognition tasks, this metric is very useful because is
+scale-invariant, thus making that the variations in global illumination
+have less impact on the class
+
+#### Mahalanobis Distance
+
+The Mahalanobis distance is a measure that takes into account the
+correlations between the variables and is also scale-invariant. However,
+due to the PCA, this distance is [equivalent to the weighted
+Euclidean](https://stackoverflow.com/questions/69811792/mahalanobis-distance-not-equal-to-euclidean-distance-after-pca#:~:text=1%20Answer,4%2C7252%2014%2023)
+distance where each dimension is scaled by the inverse of its variance.
+Therefore, given two vectors for a test image ($x$) and a training image
+($y$) of length $k$ principal components an their associated eigen value
+($\lambda$) the distance is defined as:
+
+$$d_{Mahalanobis}(\mathbf{x}, \mathbf{y}) = \sqrt{\sum_{i=1}^{k} \frac{(x_i - y_i)^2}{\lambda_i}}$$
+
+It is worth mentioning that for the Mahalanobis distance we need to add
+some regularization to address a possible problem with singular
+matrices, since the package we employ tries to invert a covariance
+matrix, which in some cases can result in a singular matrix.
+
+To implement all these distances, we implement a function called
+compute_distance, which takes as an input the name of the metric, the
+eigenvalues and the vectors $x$ and $y$. To speedup the distance
+calculations, we use the package
+[parallelDist](https://www.rdocumentation.org/packages/parallelDist/versions/0.2.7/topics/parDist)
+
+```{r}
+calculate_distance = function(X, Y, metric = "euclidean", threads = 7) {
+  X_all = rbind(as.matrix(Y),as.matrix(X))
+  
+  if (metric == "euclidean") {
+    D_all = as.matrix(parDist(X_all, method = "euclidean", threads = threads))
+    return(D_all)
+  }
+  
+  if (metric == "manhattan") {
+    D_all = as.matrix(parDist(X_all, method = "manhattan", threads = threads))
+    return(D_all)
+  } 
+  
+  if (metric == "cosine") {
+    
+    D_all = as.matrix(parDist(X_all, method = "cosine", threads = threads))
+    return(D_all)
+  }
+  
+  if (metric == "mahalanobis") {
+    S = cov(X_all)
+    eps = 1e-6
+    S = S + diag(eps, nrow(S))
+    D_all = as.matrix(parDist(X_all, method = "mahalanobis", cov = S, threads = threads))
+    return(D_all)
+  }
+  return ("Unknown distance metric")
+}
+```
+
+### PCA Function
+
+In this KNN, one hyperparameter is the number of principal components
+retained after performing the PCA. Instead of selecting an arbitrary
+integer, we go through a more robust approach and we determine this
+number using the cumulative explained variance, which can be calculated
+using the D parameter returned by the pca function.
+
+```{r}
+select_components = function(D, variance_threshold = 0.95) {
+  if (variance_threshold >= 1) return(length(D))
+  
+  total_variance = sum(D)
+  cum_variance = cumsum(D) / total_variance
+  
+  n_components = which(cum_variance >= variance_threshold)[1]
+  
+  return(n_components)
+}
+```
+
+Regarding the PCA, we also implement the function project_to_pca to
+ensure a correct project to both, train ans test splits. We always use
+the center the data using the mean obtained from the PCA analysis, which
+will be performed on the training analysis. Then we get the number of
+components determined by the previous function and project the centered
+data onto the subspace defined by the first $n$ eigenvectors.
+
+```{r}
+
+project_to_pca = function(X, pca_model, n_components) {
+
+  X_centered = sweep(X, 2, pca_model$mu, "-")
+
+  P_n = pca_model$P[, 1:n_components, drop = FALSE]
+  
+
+  X_pca = X_centered %*% P_n
+  
+  return(X_pca)
+}
+```
+
+### KNN without threshold
+
+We now implement the classifier function called knn_batch_predictor,
+which includes the recognition pipeline for all test set. The function
+takes as an input pca_model, which is the list returned by our PCA
+function for the train split. It also takes as an input a matrix of new
+test images ($X\_test$), projects them into the PCA space found during
+training, and then classifies each image. The function also gets the
+X_train_pca parameter to obtain the projected training data along with
+the train_labels just to get the training labels of each image in the
+training set.
+
+We also provide a string in the parameter metric to select which metric
+the knn is going to use to calculate the similarity. We use the function
+apply to calculate, for each row in the X_test, the distance to every
+row in the X_train. For every image in the X_test matrix, we store its
+distance to every image in the train split in a vector we call dists.
+Then we store by the distance this vector (in ascending order) and we
+only get the indexes of the first $k$ elements. Then we use these
+indexes to get the labels of the elements from the train_label vector.
+
+We then compute the frequency of each label among the $k$ neighbors and
+select the label with the highest count as the final prediction.
+Finally, the function returns a vector containing the predicted labels
+for all images in the $X\_test$ matrix. *NOTE: we add the parameter
+perform_PCA to not having to implement again the function of the KNN
+prediction*
+
+```{r}
+knn_batch_predict = function(X_test, X_train, train_labels,k = 1, metric = "euclidean",variance = 0.95,threads = 7,perform_PCA = TRUE) {
+  if (perform_PCA){
+    pca_model = pca(X_train)
+    pcs = select_components(pca_model$D, variance_threshold = variance)
+  
+    X_train = project_to_pca(X_train, pca_model, pcs)
+    X_test  = project_to_pca(X_test,  pca_model, pcs)
+  }
+  
+
+  D_all = calculate_distance(X_test, X_train, metric = metric, threads = threads)
+
+  n_train = nrow(X_train)
+  n_test  = nrow(X_test)
+
+  D_test_train = D_all[(n_train + 1):(n_train + n_test), 1:n_train, drop = FALSE]
+
+  # k-NN por filas (cada fila = un test)
+  preds = apply(D_test_train, 1, function(d) {
+    nn = order(d)[1:k]
+    labs = train_labels[nn]
+    names(which.max(table(labs)))
+  })
+
+
+  predictions = as.numeric(preds)
+  
+  
+  return(predictions)
+}
+```
+
+#### Cross-Validation
+
+After implementing the KNN core, we need to find which are the best
+hyperparameters for the algorithm. Therefore we use the Cross-Validation
+strategy, which divides the dataset into $k$ folds. Using this strategy,
+the algorithm is then trained on $k-1$ of these folds and validated on
+the remaining one. This process is repeated $k$ times so that each fold
+serves as the validation set exactly once, ensuring a robust estimate of
+the model's performance. In order to make it reusable for both the FDA
+and the PCA we implement the following function
+
+```{r}
+
+perform_kfold_cv = function(X, y, k_folds = 5, predictor, params = list(), seed = 123) {
+  set.seed(seed)
+  n_total = nrow(X)
+
+  idx = sample.int(n_total)
+  folds = cut(seq_len(n_total), breaks = k_folds, labels = FALSE)
+
+  acc = numeric(k_folds)
+
+  for (f in 1:k_folds) {
+    test_idx  = idx[folds == f]
+    train_idx = idx[folds != f]
+
+    X_train = X[train_idx, , drop = FALSE]
+    y_train = y[train_idx]
+    X_test  = X[test_idx,  , drop = FALSE]
+    y_test  = y[test_idx]
+
+    preds = do.call(predictor, c(list(
+      X_test = X_test,
+      X_train = X_train,
+      train_labels = y_train
+    ), params))
+
+    acc[f] = mean(preds == y_test)
+  }
+
+  list(mean = mean(acc), sd = sd(acc), fold_acc = acc)
+}
+
+```
+
+To perform the hyperparameter optimization, we select the grid search
+strategy since it is going to provide us the best results. This strategy
+tries all the possible combinations of hyperparameters in our search
+space. With this,we can evaluate each combination through
+Cross-Validation, thus effectively identifying the configuration that
+yields the highest predictive performance.
+
+```{r}
+grid_search = function(X, y, k_folds, grid, predictor, params_builder, seed = 123) {
+
+  grid$mean_acc = NA_real_
+  grid$sd_acc   = NA_real_
+
+  for (i in seq_len(nrow(grid))) {
+    cat("Grid", i, "/", nrow(grid), "\n")
+
+    params_i = params_builder(grid[i, , drop = FALSE])
+
+    res = perform_kfold_cv(
+      X, y,
+      k_folds = k_folds,
+      predictor = predictor,
+      params = params_i,
+      seed = seed
+    )
+
+    grid$mean_acc[i] = res$mean
+    grid$sd_acc[i]   = res$sd
+    message("Accuracy: ", res$mean)
+  }
+
+  grid[order(-grid$mean_acc, grid$sd_acc), ]
+}
+
+```
+
+Finally, we implement the code to evaluate all the possible combinations
+defined within our search space. We establish specific vectors for the
+number of neighbors ($k \in \{1, 3, 5\}$), four distinct distance
+metrics and a range of variance thresholds for the PCA. Additionally, we
+set a random seed (123) to ensure that our cross-validation splits are
+reproducible.
+
+```{r}
+
+neighbours = c(1, 3, 5)
+metrics = c("euclidean", "manhattan", "cosine", "mahalanobis")
+variances_thresholds = c(0.8, 0.85, 0.9, 0.95, 1.0)
+
+grid_pca = expand.grid(
+  knn_k = neighbours,
+  metric = metrics,
+  variance_threshold = variances_thresholds,
+  stringsAsFactors = FALSE
+)
+
+params_pca = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    variance = row$variance_threshold,
+    threads = 7,
+    perform_PCA = TRUE
+  )
+}
+
+results_pca_model = grid_search(
+  X, labels,
+  k_folds = 5,
+  grid = grid_pca,
+  predictor = knn_batch_predict,
+  params_builder = params_pca,
+  seed = 123
+)
+
+```
+
+In order to speedup the development of this assignment, we save all the
+results in a rds file.
+
+```{r}
+results_pca_model
+```
+
+```{r}
+# Guardar
+saveRDS(results_pca_model, file = "grid_search_results.rds")
+
+# Cargar después
+results_pca_model = readRDS("grid_search_results.rds")
+```
+
+In the following plot, we can observe the results of the different
+combinations we tried during the grid search:
+
+```{r}
+results_pca_model_plot = results_pca_model
+results_pca_model_plot$knn_k = factor(results_pca_model_plot$knn_k)
+
+ggplot(results_pca_model_plot,
+       aes(x = variance_threshold,
+           y = mean_acc,
+           color = knn_k,
+           group = knn_k)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  facet_wrap(~ metric, ncol = 2) +
+  labs(
+    title = "PCA + KNN performance vs explained variance",
+    x = "Explained variance threshold",
+    y = "Mean cross-validation accuracy",
+    color = "k (neighbors)"
+  ) +
+  ylim(0, 1) +
+  theme_minimal()
+
+```
+
+#### Setting Threshold
+
+Now, we are going to obtain the best value for the threshold. This
+threshold will allow our classifier to operate in an open-set
+recognition scenario, where it must not only classify known individuals
+but also reject unknown ones.
+
+We start by creating a function that calculates the distances between
+all the elements of the train set, taking into consideration if the
+label is the same, or the label is different; all based on the metric
+selected in the best model.
+
+With these distances, we can analyze the distribution of similarities
+within the same class (intra-class distances) versus between different
+classes (inter-class distances). The goal is to find a threshold that
+balances two types of errors:
+
+-   **False Acceptance Rate (FAR)**: The proportion of inter-class
+    comparisons (different people) that are incorrectly accepted as
+    matches because their distance is below the threshold.
+-   **False Rejection Rate (FRR)**: The proportion of intra-class
+    comparisons (same person) that are incorrectly rejected because
+    their distance exceeds the threshold.
+
+The `auto_threshold_eer` function computes the Equal Error Rate (EER),
+which is the point where FAR equals FRR. This represents a balanced
+trade-off between the two error types. Additionally, we identify two
+other critical points:
+
+-   **First Touch**: The maximum of the minimum inter-class distance and
+    minimum intra-class distance. This represents the most conservative
+    threshold where the distributions first overlap.
+-   **Last Touch**: The minimum of the maximum inter-class distance and
+    maximum intra-class distance. This represents the most permissive
+    threshold where the distributions last overlap.
+
+```{r}
+
+calculate_intra_inter_distances = function(X_train_pca, train_labels, metric = "manhattan") {
+  
+  D_all = calculate_distance(X_train_pca, X_train_pca, metric = metric, threads = 7)
+  n = nrow(X_train_pca)
+  
+  intra_distances = c()
+  inter_distances = c()
+
+  for (i in 1:(n-1)) {
+    for (j in (i+1):n) {
+      dist_ij = D_all[i+n, j]
+      
+      if (train_labels[i] == train_labels[j]) {
+        intra_distances = c(intra_distances, dist_ij)
+      } else {
+        inter_distances = c(inter_distances, dist_ij)
+      }
+    }
+  }
+  
+  return(list(
+    intra = intra_distances,
+    inter = inter_distances
+  ))
+}
+
+auto_threshold_eer = function(d_same, d_diff, grid_n = 5000) { 
+  d_same = d_same[is.finite(d_same)] 
+  d_diff = d_diff[is.finite(d_diff)]
+  x_min = min(c(d_same, d_diff)) 
+  x_max = max(c(d_same, d_diff))
+  tg = seq(x_min, x_max, length.out = grid_n) 
+  FAR = sapply(tg, function(t) 
+    mean(d_diff <= t)
+  ) 
+  FRR = sapply(tg, function(t) 
+    mean(d_same > t)
+  ) 
+  i_star = which.min(abs(FAR - FRR)) 
+  list(threshold = tg[i_star], FAR = FAR[i_star], FRR = FRR[i_star])
+  }
+
+
+plot_intra_inter_distances = function(distances,
+                                       label_thresholds = FALSE,
+                                       digits = 2,
+                                       cex = 0.9,
+                                       y_frac = 0.92) {
+
+  h_intra = hist(distances$intra, breaks = 50, plot = FALSE)
+  h_inter = hist(distances$inter, breaks = 50, plot = FALSE)
+
+  hist(distances$intra, breaks = 50, col = rgb(0, 0, 1, 0.5),
+       main = "",
+       xlab = "Distance", ylab = "Frequency",
+       xlim = range(c(distances$intra, distances$inter)),
+       ylim = c(0, max(c(h_intra$counts, h_inter$counts)))
+  )
+  hist(distances$inter, breaks = 50, col = rgb(1, 0, 0, 0.5), add = TRUE)
+
+  legend("topright", legend = c("Intra label", "Inter label"),
+         fill = c(rgb(0, 0, 1, 0.5), rgb(1, 0, 0, 0.5)))
+
+
+  optimal = auto_threshold_eer(distances$intra, distances$inter)
+  eer = (optimal$FAR + optimal$FRR) / 2  
+
+  first_touch = max(min(distances$inter), min(distances$intra))
+  last_touch  = min(max(distances$inter), max(distances$intra))
+
+  FAR_first = mean(distances$inter <= first_touch)
+  FRR_first = mean(distances$intra >  first_touch)
+
+  FAR_last  = mean(distances$inter <= last_touch)
+  FRR_last  = mean(distances$intra >  last_touch)
+
+  FAR_opt = optimal$FAR
+  FRR_opt = optimal$FRR
+
+  abline(v = first_touch,       col = "orange", lwd = 2, lty = 2)
+  abline(v = optimal$threshold, col = "green",  lwd = 2, lty = 2)
+  abline(v = last_touch,        col = "purple", lwd = 2, lty = 2)
+
+  legend("topright",
+         legend = c("Intra label", "Inter label", "Primer toque", "Óptimo (EER)", "Último toque"),
+         fill = c(rgb(0, 0, 1, 0.5), rgb(1, 0, 0, 0.5), NA, NA, NA),
+         border = c("black", "black", NA, NA, NA),
+         lty = c(NA, NA, 2, 2, 2),
+         col = c(NA, NA, "orange", "green", "purple"),
+         lwd = c(NA, NA, 2, 2, 2))
+
+  usr = par("usr")
+  y_text = usr[3] + y_frac*(usr[4]-usr[3])
+  oldxpd = par(xpd = NA); on.exit(par(oldxpd), add = TRUE)
+
+  if (label_thresholds) {
+    text(first_touch,       y_text, round(first_touch, digits),       pos = 3, cex = cex)
+    text(optimal$threshold, y_text, round(optimal$threshold, digits), pos = 3, cex = cex)
+    text(last_touch,        y_text, round(last_touch, digits),        pos = 3, cex = cex)
+  }
+
+
+  return(list(
+    optimal = c(optimal, EER = eer),
+    first_touch = list(threshold = first_touch, FAR = FAR_first, FRR = FRR_first),
+    last_touch  = list(threshold = last_touch,  FAR = FAR_last,  FRR = FRR_last)
+  ))
+}
+
+```
+
+As we are more interested on finding the best classifier for an open-set
+problem, we now find the minimum variance needed to get an accuracy of
+1.0 for each metric and plot how these 4 metrics compute the distances
+for both within and between classes:
+
+```{r}
+
+get_min_vt_per_metric = function(results_fda,
+                                  metrics = c("euclidean","manhattan","cosine","mahalanobis")) {
+
+  res_list = lapply(metrics, function(m) {
+    dfm = results_fda[results_fda$metric == m & results_fda$mean_acc == 1, , drop = FALSE]
+    if (nrow(dfm) == 0) {
+      return(data.frame(metric = m, variance_threshold = NA_real_))
+    }
+    dfm[which.min(dfm$variance_threshold), c("metric","variance_threshold"), drop = FALSE]
+  })
+
+  do.call(rbind, res_list)
+}
+
+best_vts_pca = get_min_vt_per_metric(results_pca_model)
+```
+
+```{r}
+plot_pca_threshold_grid = function(X, labels, best_vts) {
+
+  oldpar = par(no.readonly = TRUE)
+  on.exit(par(oldpar))
+  par(mfrow = c(2,2), mar = c(4,4,3,1))
+
+  for (i in seq_len(nrow(best_vts))) {
+    m  = as.character(best_vts$metric[i])
+    vt = best_vts$variance_threshold[i]
+
+
+    if (is.na(vt)) {
+      plot.new()
+      title(main = paste0(m, " (no mean_acc=1)"))
+      text(0.5, 0.5, "No variance_threshold\nwith mean_acc = 1", cex = 1)
+      next
+    }
+
+   
+    pca_model = pca(X)
+    n_components = select_components(pca_model$D, variance_threshold = vt)
+    X_pca_full = project_to_pca(X, pca_model, n_components)
+
+    
+    distances_pca = calculate_intra_inter_distances(X_pca_full, labels, metric = m)
+
+    
+    plot_intra_inter_distances(distances_pca)
+    title(main = paste0("PCA | ", m, " | vt=", vt))
+  }
+}
+plot_pca_threshold_grid(X, labels, best_vts_pca)
+```
+
+Among all the evaluated metrics, we select the one that employ the
+manhattan distance, 1 neighbors and the components needed to explain, at
+least, 80% of the variance. We select this model because it achieves a
+perfect accuracy (100%) and its computational cost is much lower than
+the ones that need more components. After this, we save all the results
+in an rds file to speed up the development of this assignment.
+
+```{r}
+best_model = results_pca_model[1, ]
+pca_model = pca(X)
+n_components = select_components(pca_model$D, variance_threshold = best_model$variance_threshold)
+X_pca_full = project_to_pca(X, pca_model, n_components)
+
+```
+
+```{r}
+
+distances_full = calculate_intra_inter_distances(X_pca_full, labels, metric = as.character(best_model$metric))
+thresholds_full = plot_intra_inter_distances(distances_full,label_thresholds = TRUE)
+```
+
+For our application, we prioritize minimizing false positives (FAR) over
+false negatives (FRR), since incorrectly accepting an unknown person as
+a known individual is more critical than failing to recognize a known
+person. Therefore, we select the **first touch threshold** (53.5 for the
+PCA+Manhattan model), which provides the lowest FAR while maintaining
+reasonable FRR.
+
+### KNN using threshold
+
+After calculating the threshold, we now implement a new KNN algorithm.
+This new algorithm takes into account the previously threshold we
+previously defined. With this we are providing to the algorithm the
+capacity to perform in what is called open-set recognition. If the
+distance between a test observation and its nearest neighbor in the
+projected PCA space exceeds the limit $\tau$, the model assigns a label
+of 0. This ensures that the model only predicts specific classes when
+the test data is sufficiently similar to the training distribution. The
+formal definition is: $$\min \{ d(x, y_i) : y_i \in N_k(x) \} > \tau$$
+Where $x$ is the new test sample and $N_k(x)$ is the set of indices of
+the $k$ nearest neighbors.
+
+*NOTE: we add the parameter perform_PCA to not having to implement again
+the function of the KNN prediction*
+
+```{r}
+knn_batch_predict_threshold = function(X_test, X_train, train_labels,
+                                        k = 1, metric = "euclidean",
+                                        variance = 0.95,
+                                        threshold = Inf,
+                                        threads = 7,
+                                        perform_PCA = TRUE
+                                        ) {
+  if (perform_PCA){
+    pca_model = pca(X_train)
+    pcs = select_components(pca_model$D, variance_threshold = variance)
+  
+    X_train = project_to_pca(X_train, pca_model, pcs)
+    X_test  = project_to_pca(X_test,  pca_model, pcs)
+  }
+  
+
+  D_all = calculate_distance(X_test, X_train, metric = metric, threads = threads)
+
+  n_train = nrow(X_train)
+  n_test  = nrow(X_test)
+
+  D_test_train = D_all[(n_train + 1):(n_train + n_test), 1:n_train, drop = FALSE]
+
+  preds = apply(D_test_train, 1, function(d) {
+    nn = order(d)[1:k]
+    dmin = d[nn[1]]
+
+    if (dmin > threshold) return(0)
+
+    labs = train_labels[nn]
+    as.numeric(names(which.max(table(labs))))
+  })
+
+  as.numeric(preds)
+}
+```
+
+As now we have a different algorithm, we now find its optimal
+hyperparameters again. However, we now must evaluate the model's ability
+to not only classify known faces correctly but also to reject faces it
+has never seen before. To simulate this open-set environment, we
+implement a custom cross validation strategy. In this case, we divide
+the data in 5 folds and in each fold, we only have 5 different persons,
+that is 30 images. Therefore, for every training interaction we exclude
+one of this folds to place some subjects only in the test set, thus
+evaluating its capacity to detect personas that has never seen.
+
+For the remaining subjects, we keep one image per subject in th test
+split and we use the rest for training. With this we try to find the
+best trade-off between the close-set and open-set detection ability of
+our model.
+
+```{r}
+perform_openset_cv = function(X, y,
+                              k_folds = 5,
+                              predictor,
+                              params = list(),
+                              seed = 123) {
+  set.seed(seed)
+
+  unique_people = unique(y)
+  shuffled_people = sample(unique_people)
+
+
+  folds_id = cut(seq_along(shuffled_people), breaks = k_folds, labels = FALSE)
+  folds_subjects = split(shuffled_people, folds_id)
+
+  acc_known   = numeric(k_folds)
+  acc_unknown = numeric(k_folds)
+
+  for (f in 1:k_folds) {
+    unknown_people = folds_subjects[[f]]
+    known_people   = setdiff(unique_people, unknown_people)
+
+    # Unknown: todos sus samples van a test
+    idx_unknown_test = which(y %in% unknown_people)
+
+    # Known: dejamos 1 imagen por sujeto para test, resto train
+    idx_known_train = integer(0)
+    idx_known_test  = integer(0)
+
+    for (person in known_people) {
+      person_idxs   = which(y == person)
+      test_instance = sample(person_idxs, 1)
+      train_instances = setdiff(person_idxs, test_instance)
+
+      idx_known_test  = c(idx_known_test,  test_instance)
+      idx_known_train = c(idx_known_train, train_instances)
+    }
+
+    X_train_fold = X[idx_known_train, , drop = FALSE]
+    y_train_fold = y[idx_known_train]
+
+
+    X_test_known = X[idx_known_test, , drop = FALSE]
+    y_test_known = y[idx_known_test]
+
+    preds_known = do.call(predictor, c(list(
+      X_test = X_test_known,
+      X_train = X_train_fold,
+      train_labels = y_train_fold
+    ), params))
+
+    acc_known[f] = mean(preds_known == y_test_known)
+
+    X_test_unknown = X[idx_unknown_test, , drop = FALSE]
+
+    preds_unknown = do.call(predictor, c(list(
+      X_test = X_test_unknown,
+      X_train = X_train_fold,
+      train_labels = y_train_fold
+    ), params))
+
+    acc_unknown[f] = mean(preds_unknown == 0)
+  }
+
+  list(
+    acc_known_mean     = mean(acc_known),
+    acc_unknown_mean   = mean(acc_unknown),
+    overall_mean       = mean(c(acc_known, acc_unknown)),
+    acc_known_folds    = acc_known,
+    acc_unknown_folds  = acc_unknown
+  )
+}
+```
+
+In this case, we also perform a grid search to find the best
+hyperparameters:
+
+```{r}
+grid_search_open_set = function(X, y,
+                                k_folds,
+                                grid,
+                                predictor,
+                                params_builder,
+                                seed = 123) {
+
+  grid$acc_known   = NA_real_
+  grid$acc_unknown = NA_real_
+  grid$overall     = NA_real_
+
+  for (i in seq_len(nrow(grid))) {
+    cat("Grid", i, "/", nrow(grid), "\n")
+
+    params_i = params_builder(grid[i, , drop = FALSE])
+
+    r = perform_openset_cv(
+      X, y,
+      k_folds = k_folds,
+      predictor = predictor,
+      params = params_i,
+      seed = seed
+    )
+
+    grid$acc_known[i]   = r$acc_known_mean
+    grid$acc_unknown[i] = r$acc_unknown_mean
+    grid$overall[i]     = r$overall_mean
+
+    cat("Overall:", r$overall_mean,
+        " Unknown:", r$acc_unknown_mean,
+        " Known:", r$acc_known_mean, "\n")
+  }
+
+  grid[order(-grid$overall, -grid$acc_unknown, -grid$acc_known), , drop = FALSE]
+}
+```
+
+When executing the hyperparameters optimization, we do not evaluate all
+the metrics since we calculate the distance threshold using the
+manhattan distance and it makes no sense to evaluate the other metrics.
+
+```{r}
+set.seed(123)
+
+neighbours = c(1, 3, 5)
+metrics = c("manhattan")
+variances_thresholds = c(0.8, 0.85, 0.9, 0.95, 1.0)
+thr = 53.5
+
+grid_open_pca = expand.grid(
+  threshold = thr,
+  knn_k = neighbours,
+  metric = metrics,
+  variance_threshold = variances_thresholds,
+  stringsAsFactors = FALSE
+)
+
+params_open_pca = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    variance = row$variance_threshold,
+    threshold = row$threshold,
+    threads = 7,
+    perform_PCA = TRUE
+  )
+}
+
+results_pca_model_threshold = grid_search_open_set(
+  X, labels,
+  k_folds = 5,
+  grid = grid_open_pca,
+  predictor = knn_batch_predict_threshold,
+  params_builder = params_open_pca,
+  seed = 123
+)
+```
+
+As well as we previously did, we also save the results of this search to
+speedup the development of the assignment.
+
+```{r}
+# Guardar
+saveRDS(results_pca_model_threshold, file = "grid_search_threshold_results.rds")
+
+# Cargar después
+results_pca_model_threshold = readRDS("grid_search_threshold_results.rds")
+results_pca_model_threshold
+```
+
+```{r}
+results_pca_model_threshold_plot = results_pca_model_threshold
+results_pca_model_threshold_plot$knn_k = factor(results_pca_model_threshold_plot$knn_k)
+
+ggplot(results_pca_model_threshold_plot,
+       aes(x = variance_threshold,
+           y = overall,
+           color = knn_k,
+           group = knn_k)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "PCA + KNN performance vs explained variance",
+    x = "Explained variance threshold",
+    y = "Mean cross-validation accuracy",
+    color = "k (neighbors)"
+  ) +
+  ylim(0, 1) +
+  theme_minimal()
+
+```
+
+After performing the grid search to find the best hyperparameters, we
+can see that our algorithm achieves the best results when using the 1
+nearest neighbor, the manhattan distance and the principal components
+that explain at least 85% of the variance. With this configuration KNN
+achieves an accuracy of 0.9733333 when having to detect people that has
+never seen over the same background, which is a very difficult task.
+Additionally, we observe that the model usually detects people that has
+seen during training with a 0.92 accuracy, which is a very good value.
+
+## Classifier without PCA
+
+### KNN without threshold
+
+We now perform all the previous steps but without using PCA. That is, in
+this case KNN uses the original pixel vectors. However, we previously
+add some options when performing the KNN to allow the reuse of code and
+not having to explicitly do all the previous steps. Therefore, we
+directly perform a grid search strategy to find the best hyperparameters
+when not using any threshold and PCA. For this case, we do not need to
+indicate any variance threshold because we do not perform PCA. For this
+study we need to delete the mahalanobis distance because of
+computational constrainnts
+
+```{r}
+neighbours = c(1, 3, 5)
+metrics = c("euclidean", "manhattan", "cosine")
+
+grid_full = expand.grid(
+  knn_k = neighbours,
+  metric = metrics,
+  stringsAsFactors = FALSE
+)
+
+params_full = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    threads = 7,
+    perform_PCA = FALSE
+  )
+}
+
+results_full_model_no_threshold = grid_search(
+  X, labels,
+  k_folds = 5,
+  grid = grid_full,
+  predictor = knn_batch_predict,
+  params_builder = params_full,
+  seed = 123
+)
+```
+
+As well as we previously did, we also save the results of this search to
+speedup the development of the assignment.
+
+```{r}
+# Guardar
+saveRDS(results_full_model_no_threshold, file = "grid_search_no_pca_results.rds")
+
+# Cargar después
+results_full_model_no_threshold = readRDS("grid_search_no_pca_results.rds")
+```
+
+```{r}
+results_full_model_no_threshold_plot = results_full_model_no_threshold
+results_full_model_no_threshold_plot$results_full_model_no_threshold_plot = factor(results_full_model_no_threshold_plot$knn_k)
+
+ggplot(results_full_model_no_threshold_plot, aes(x = knn_k, y = mean_acc, fill = metric)) +
+  geom_col(position = "dodge") +
+  ylim(0, 1) +
+  labs(title="KNN sin PCA (sin Mahalanobis)", x="k", y="Accuracy") +
+  theme_minimal()
+
+```
+
+We can observe that the algorithm gets the best results when using 1
+neighbor and the euclidean or manhattan distance. However, in this case,
+we observe much less 1.0 accuracy metrics. This could be because using
+all the features are introducing noise, making that the model overfits
+to the training split. Therefore, its performance worsens when
+increasing the number of neighbors or when applying metrics that are
+less robust to the sparsity of the original high-dimensional space.
+
+#### Threshold analysis
+
+Similar to what we previously conduct, we conduct an analysis to find
+the best threshold to make our algorithm capable of detecting people
+that has not seen during training. To this end, we leverage the
+previously defined functions to find the best one:
+
+```{r}
+get_best_k_per_metric = function(results, metrics = unique(results$metric)) {
+  out = do.call(rbind, lapply(metrics, function(m) {
+    dfm = results[results$metric == m, , drop = FALSE]
+    df1 = dfm[dfm$mean_acc == 1, , drop = FALSE]
+    if (nrow(df1) > 0) {
+      best = df1[which.min(df1$knn_k), , drop = FALSE]
+    } else {
+      best = dfm[order(-dfm$mean_acc, dfm$sd_acc, dfm$knn_k), , drop = FALSE][1, , drop = FALSE]
+    }
+
+    best[, c("metric", "knn_k", "mean_acc", "sd_acc"), drop = FALSE]
+  }))
+  rownames(out) = NULL
+  out
+}
+
+
+plot_no_pca_threshold_grid = function(X, labels, best_ks) {
+
+  oldpar = par(no.readonly = TRUE); on.exit(par(oldpar))
+  par(mfrow = c(2,2), mar = c(4,4,3,1))
+
+  for (i in seq_len(nrow(best_ks))) {
+    m  = as.character(best_ks$metric[i])
+    kk = best_ks$knn_k[i]
+    acc = best_ks$mean_acc[i]
+
+    distances = tryCatch({
+      calculate_intra_inter_distances(X, labels, metric = m)
+    }, error = function(e) NULL)
+
+    if (is.null(distances)) {
+      plot.new()
+      title(main = paste0(m, " (error)"))
+      text(0.5, 0.5, "No se pudo calcular\n(distancia demasiado pesada)", cex = 1)
+      next
+    }
+
+    plot_intra_inter_distances(distances)
+    title(main = paste0("No PCA | ", m, " | best k=", kk, " | acc=", round(acc,3)))
+  }
+}
+
+best_ks = get_best_k_per_metric(results_full_model_no_threshold)
+plot_no_pca_threshold_grid(X, labels, best_ks)
+```
+
+As both metrics have overlapped instances, we select the manhattan
+distance in order to make a full comparison with the KNN algorithm in
+which we perform a PCA.
+
+```{r}
+best_model = results_full_model_no_threshold[1, ]
+distances_full = calculate_intra_inter_distances(X, labels, metric = "manhattan")
+thresholds_full = plot_intra_inter_distances(distances_full, ,label_thresholds = TRUE)
+```
+
+In this last figure we can observe three different thresholds. As we
+previously did, we select the left threshold, 9157.06, because in
+classification tasks false positives are penalized more than false
+negatives.
+
+### KNN using threshold
+
+Following the same strategy as before we select the number 39.32754 as
+our threshold because we focus on FAR. Therefore we now execute another
+grid search but using the new threshold. To the end, we leverage the
+function previously defined for the grid search using the threshold.
+However in this case we not only keep the distance as a constant, but
+rather we delete the variances because we do not perform PCA:
+
+```{r}
+neighbours = c(1, 3, 5)
+metrics = c("manhattan")
+thr = 9157.06
+
+grid_open_full = expand.grid(
+  threshold = thr,
+  knn_k = neighbours,
+  metric = metrics,
+  stringsAsFactors = FALSE
+)
+
+params_open_full = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    threshold = row$threshold,
+    threads = 7,
+    perform_PCA = FALSE
+  )
+}
+
+results_full_model_threshold = grid_search_open_set(
+  X, labels,
+  k_folds = 5,
+  grid = grid_open_full,
+  predictor = knn_batch_predict_threshold,
+  params_builder = params_open_full,
+  seed = 123
+)
+
+```
+
+```{r}
+# Guardar
+saveRDS(results_full_model_threshold, file = "grid_search_no_pca_threshold_results.rds")
+
+# Cargar después
+results_full_model_threshold = readRDS("grid_search_no_pca_threshold_results.rds")
+```
+
+```{r}
+results_full_model_threshold_plot = results_full_model_threshold
+
+ggplot(results_full_model_threshold_plot,
+       aes(x = knn_k,
+           y = overall,)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "KNN performance vs K neighbours",
+    x = "Number of k (neighbors)",
+    y = "Mean cross-validation accuracy"
+  ) +
+  ylim(0, 1) +
+  theme_minimal()
+
+```
+
+## Conclusions
+
+In this section we compare the two KNN classifiers that incorporate the
+distance threshold ($\tau$), which are:
+
+-   PCA + KNN : This model employs the manhattan distance 1 $k$
+    neighbors, variance $\ge$ 85 % and $\tau$=53.5
+-   KNN : This model employs the manhattan distance 1 $k$ neighbors and
+    $\tau$ = 9157.06
+
+Both approaches are open-world approaches and both model achieve strong
+results under our open-world cross-validation strategy. As we can see in
+the following cell, the model that employs all the pixels perfectly
+detect unknown subjects since it achieves an accuracy of 1.0 for this
+task, while the PCA-based approach achieves a score of approximately
+0.97.
+
+When detecting known subjects, the version employing all pixels also
+outperforms the one using PCA by 0.03 points (0.95 vs. 0.92). Although
+the PCA model shows a slight decrease in performance, this difference is
+very small, thus making the use of PCA worthwhile since it allows us to
+obtain almost the same accuracy while greatly reducing the
+dimensionality of the problem.
+
+```{r}
+
+best_pca  = results_pca_model_threshold[1, ]
+best_full = results_full_model_threshold[1, ]
+
+comparison_table = data.frame(
+  Model = c("PCA + KNN + Threshold", "KNN + Threshold"),
+  Distance = c(best_pca$metric, best_full$metric),
+  k = c(best_pca$knn_k, best_full$knn_k),
+  Variance = c(
+    paste0(best_pca$variance_threshold * 100, "%"),
+    "No PCA"
+  ),
+  Threshold = c(best_pca$threshold, best_full$threshold),
+  Known_Accuracy = c(best_pca$acc_known, best_full$acc_known),
+  Unknown_Accuracy = c(best_pca$acc_unknown, best_full$acc_unknown),
+  Overall_Accuracy = c(best_pca$overall, best_full$overall)
+)
+
+comparison_table
+
+```
+
+# Part B
+
+## FDA
+
+### Computing FDA
+
+We then perform Fisher Discriminant Analysis (FDA) on our dataset. To
+this end, we initially implement a function we call fda which takes as
+an input a matrix $X \in \mathbb{R}^{n\times d}$ and a label vector
+$y\in \mathbb{R}^n$ where $n$ is the dimensionality and d is the
+dimensionality of the feature space ($d=height\times width\times3$).
+
+With the use of FDA we try to find the linear projection that maximized
+class separability by simultaneously maximizing the maximizing the
+dispersion between classes and minimizing the variability between
+instances within the same class. To this end, we initially we calculate
+the global mean vector ($\mu_{global}$) by computing the means of the
+columns of X:
+
+$$\mu_{global}=\frac{1}{n}\cdot\sum_{i=1}^{n}x_i$$ After this, for each
+class we compute its class mean vector $\mu_c$ as:
+
+$$\mu_{c}=\frac{1}{n_c}\cdot\sum_{x_i\in c}^{n_c}x_i$$ We the use these
+quantities to define the within-class scatter matrix $S_W$, which
+measures the variability of samples around around their corresponding
+class means:
+$$S_W = \sum_{c}{\sum_{x_i\in c}^{n_c}{(x_i-\mu_c)(x_i-\mu_c)^T}}$$ We
+also define the between class matrix ($S_B$), which measures the
+dispersion of the class means with respect to the global mean:
+
+$$S_B = \sum_{c}(\mu_c-\mu_{global})(\mu_c-\mu_{global})^T$$ As
+previously mentioned, FDA then finds a projection matrix that maximizes
+the ratio of between-class scatter to within-class scatter, which is
+equal to solve the generalized eigenvalue problem defined as:
+$$S_B w = \lambda w S_W$$ If we assume that $S_W$ is a non-singular
+matrix, we need to find the eigenvectors and eigenvalues of
+$S_W^{-1}S_Bw=\lambda w$. We then order the eigenvalues in descending
+order and get the top $k$ eigenvectors corresponding to these
+eigenvalues. These eigenvectors are the discriminant vectors that form
+the columns of our projection matrix $W \in \mathbb{R}^{d\times k}$.
+
+It is worth mentioning that as we have a huge number of features for
+each image (108,000), we also need to previously perform a PC over the
+$X$ matrix because if not $S_B$ and $S_W$ would have an enourmous
+dimensionality ($108,000\times 108,000$) and we would not be able to
+perform FDA. After this PCA analysis, we select a threshold of 0.99 to
+ensure that we keep almost all relevant information while removing noise
+and redundancy. This PCA-reduced space allows the inversion of $S_W$,
+after which we apply a FDA to obtain the discriminant components.
+
+Finally the function returns returns $\mu_{global}$, $W$ (denoted as
+$P$) and the selected eigenvalues ($D$).
+
+Due to the high dimensionality of our data ($d = 108,000$ features with
+only $n = 150$ samples), we face a critical problem: the scatter
+matrices $S_W$ and $S_B$ would be singular and non-invertible. To solve
+this, we first apply PCA retaining all components (variance threshold =
+1.0), which reduces the dimensionality to at most $n-1 = 149$ while
+keeping all the discriminative information. This makes $S_W$ invertible
+in the reduced space. Additionally, we add a small regularization term
+($\epsilon = 10^{-4}$) to the diagonal of $S_W$ to avoid numerical
+instabilities during inversion.
+
+It's also important to note that FDA is theoretically limited to
+producing at most $C-1$ discriminant directions, where $C$ is the number
+of classes. Since we have 25 people in our dataset, we can obtain at
+most 24 meaningful discriminant components. This is because $S_B$ has
+rank at most $C-1$, so any additional eigenvectors would have zero
+eigenvalues and provide no useful information. Therefore, we explicitly
+limit our discriminant vectors to $r_{max} = 24$.
+
+```{r}
+fda = function (X,y){
+  pca_model = pca(X)
+  m = select_components(pca_model$D, variance_threshold = 1.0)
+  X_pca = project_to_pca(X, pca_model, m)
+
+  mu_global = colMeans(X_pca)
+  classes = unique(y)
+  d = ncol(X_pca)
+
+  S_W = matrix(0, nrow = d, ncol = d)
+  S_B = matrix(0, nrow = d, ncol = d)
+
+  for (c in classes) {
+    X_c = X_pca[y == c, , drop = FALSE]
+    n_c = nrow(X_c)
+    mu_c = colMeans(X_c)
+
+    X_centered = sweep(X_c, 2, mu_c, "-")
+    S_W = S_W + crossprod(X_centered)
+
+    mean_diff = matrix(mu_c - mu_global, ncol = 1)
+    S_B = S_B + n_c * tcrossprod(mean_diff)
+  }
+
+  eps = 1e-4
+  S_W_reg = S_W + diag(eps, d)
+
+  M = solve(S_W_reg, S_B)
+  eig = eigen(M)
+
+  idx = order(Re(eig$values), decreasing = TRUE)
+  eigenvalues = Re(eig$values[idx])
+  eigenvectors = Re(eig$vectors[, idx, drop = FALSE])
+
+
+  C = length(classes)
+  r_max = min(C - 1, ncol(eigenvectors))
+
+  W = eigenvectors[, 1:r_max, drop = FALSE]
+  D = eigenvalues[1:r_max] / sum(abs(eigenvalues))
+
+  return(list(mu_global = mu_global, P = W, D = D))
+}
+
+
+```
+
+### Checking FDA
+
+As we previously did, we now plot how the instances are distributed in a
+3D space after performing the FDA. To this end we first conduct the FDA
+over the full PCA and then we project the eigenvectors. As we already
+have a basis composed by the eigenvectors, we now compute the projection
+of the original spaces in that space. However, as we conduct a PCA in
+the FDA over the dataset we first need to perform this analysis, we then
+select the same threshold (1.0) as we did when performing the PCA. We
+the center the resulting PCA features using the global mean computed
+during FDA and projected onto the FDA discriminant vectors. Finally, the
+samples are represented in the FDA space, where we can plot the class
+dispersion. As we have a very complex task when having to do it for test
+and train, we implement a function for this projection. In order to make
+it reusable, in this function we do not only return the data projected,
+but also the pca function to get it from the training pca and use it
+over the test split.
+
+```{r}
+
+project_to_fda = function(X, pca_model=NULL, fda_model) {
+  if(missing(pca_model)){
+    pca_model = pca(X)
+  }
+
+  m = select_components(pca_model$D, 1.0)
+  X_pca = project_to_pca(X, pca_model, m)
+
+  X_pca_centered = sweep(X_pca, 2, fda_model$mu_global, "-")
+
+  X_fda = X_pca_centered %*% fda_model$P
+
+  return(list(X_fda = X_fda,pca_model = pca_model))
+}
+
+```
+
+```{r}
+fda_model =  fda (X,labels)
+X_fda= project_to_fda(X, fda_model = fda_model)$X_fda
+```
+
+```{r}
+plot_fda_3d = function(X_fda, labels) {
+  df = data.frame(FD1 = X_fda[,1], FD2 = X_fda[,2], FD3 = X_fda[,3], ID = factor(labels))
+  
+  plot_ly(df, x = ~FD1, y = ~FD2, z = ~FD3, color = ~ID,
+          text = ~paste("ID:", ID),
+          type = "scatter3d", mode = "markers") %>%
+    layout(title = "FDA Projection (FD1 vs FD2 vs FD3)")
+}
+
+plot_fda_3d(X_fda, labels)
+
+```
+
+## KNN without using threshold
+
+For this section, we perform a study of the best hyperparameters for KNN
+without using any distance threshold in the FDA space. Unlike the PCA
+approach where we used the explained variance as a direct
+hyperparameter, FDA presents a different challenge: the maximum number
+of discriminant directions is limited by $r_{max} = \min(C-1, d)$, where
+$C$ is the number of classes and $d$ is the dimensionality after the
+internal PCA.
+
+Since FDA already involves an internal PCA step (to make the scatter
+matrices invertible), we need to adapt our KNN implementation. In this
+new version, we keep the internal PCA variance threshold fixed at 1.0
+(retaining all principal components) to ensure we don't lose
+discriminative information before applying FDA. However, we treat the
+**number of Fisher discriminant components** as a hyperparameter to
+optimize.
+
+The key differences in this implementation are:
+
+1.  **Fixed PCA preprocessing**: Unlike Part A where PCA variance was a
+    hyperparameter, here the internal PCA (with variance=1.0) is a fixed
+    preprocessing step within FDA.
+
+2.  **FDA components as hyperparameter**: Instead of variance explained,
+    we directly specify the number of discriminant directions $r$ to
+    retain. Since FDA maximizes class separability, even the first few
+    components can be highly discriminative.
+
+3.  **Reusability consideration**: We implement
+    `select_fda_components_k` to handle the component selection,
+    ensuring we never exceed $r_{max} = C-1 = 24$ (since we have 25
+    classes). This function validates that the requested number of
+    components is within valid bounds.
+
+The `knn_batch_predict_FDA` function encapsulates the entire pipeline:
+it performs FDA on the training data (including internal PCA), projects
+both training and test data into the FDA space, selects the top $r$
+discriminant components, and then applies k-NN classification. This
+modular design allows us to explore how classification performance
+varies with different numbers of FDA components, helping us find the
+optimal balance between dimensionality reduction and discriminative
+power.
+
+```{r}
+select_fda_components_k = function(r, max_r) {
+  if (is.null(r) || is.na(r)) return(max_r)
+  r = as.integer(r)
+  r = max(1, min(r, max_r))
+  r
+}
+```
+
+```{r}
+knn_batch_predict_FDA = function(X_test, X_train, train_labels,
+                                 k = 1,
+                                 metric = "euclidean",
+                                 n_components = NULL, 
+                                 threads = 7,
+                                 perform_FDA = TRUE) {
+
+  if (perform_FDA){
+
+    fda_model = fda(X_train, train_labels)
+
+    res_train = project_to_fda(X_train, fda_model = fda_model)
+    X_train_fda = res_train$X_fda
+    pca_model   = res_train$pca_model
+
+    X_test_fda = project_to_fda(X_test, pca_model = pca_model, fda_model = fda_model)$X_fda
+
+    r_max = ncol(X_train_fda)
+    r     = select_fda_components_k(n_components, r_max)
+
+    X_train_fda = X_train_fda[, 1:r, drop = FALSE]
+    X_test_fda  = X_test_fda[,  1:r, drop = FALSE]
+
+  } else {
+    X_train_fda = X_train
+    X_test_fda  = X_test
+  }
+
+  D_all = calculate_distance(X_test_fda, X_train_fda, metric = metric, threads = threads)
+
+  n_train = nrow(X_train_fda)
+  n_test  = nrow(X_test_fda)
+  D_test_train = D_all[(n_train + 1):(n_train + n_test), 1:n_train, drop = FALSE]
+
+  preds = apply(D_test_train, 1, function(d) {
+    nn   = order(d)[1:k]
+    labs = train_labels[nn]
+    names(which.max(table(labs)))
+  })
+
+  as.numeric(preds)
+}
+```
+
+Now we can leverage the previous functions defined for grid search and
+get the best hyperparameters for this new version of KNN in a closed-set
+environment:
+
+```{r}
+neighbours = c(1, 3, 5)
+metrics    = c("euclidean", "manhattan", "cosine","mahalanobis")
+fda_components = 10:24
+
+grid_fda = expand.grid(
+  knn_k = neighbours,
+  metric = metrics,
+  n_components = fda_components,
+  stringsAsFactors = FALSE
+)
+
+params_fda = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    n_components = row$n_components,
+    threads = 7,
+    perform_FDA = TRUE
+  )
+}
+
+results_fda_model = grid_search(
+  X, labels,
+  k_folds = 5,
+  grid = grid_fda,
+  predictor = knn_batch_predict_FDA,
+  params_builder = params_fda,
+  seed = 123
+)
+```
+
+```{r}
+# Guardar
+saveRDS(results_fda_model, file = "grid_search_fda_results.rds")
+
+# Cargar después
+results_fda_model = readRDS("grid_search_fda_results.rds")
+results_fda_model
+```
+
+After performing the grid search, we can observe that only 2
+combinations get an accuracy of 1.0. However this is in an closed-set
+environment. As we are more interested on finding the best classifier
+for an open-set problem, we now plot how the metrics of these 2
+combinations compute the distances for both within and between classes:
+
+### Threshold Analysis
+
+```{r}
+get_min_components_per_metric_fda = function(results_fda,
+                                             metrics = unique(results_fda$metric)) {
+
+  out = do.call(rbind, lapply(metrics, function(m) {
+
+    dfm = results_fda[results_fda$metric == m & results_fda$mean_acc == 1, , drop = FALSE]
+
+    if (nrow(dfm) == 0) {
+      return(data.frame(metric = m, knn_k = NA_integer_, n_components = NA_integer_))
+    }
+
+
+    dfm = dfm[dfm$n_components == min(dfm$n_components), , drop = FALSE]
+
+    dfm = dfm[dfm$knn_k == min(dfm$knn_k), , drop = FALSE]
+
+    dfm[1, c("metric","knn_k","n_components"), drop = FALSE]
+  }))
+
+  rownames(out) = NULL
+  out
+}
+
+
+plot_fda_threshold_grid_mincomp = function(X, labels, results_fda_model) {
+
+  best = get_min_components_per_metric_fda(results_fda_model)
+
+  best_ok = best[!is.na(best$n_components), , drop = FALSE]
+
+  if (nrow(best_ok) == 0) {
+    message("No metric got a mean_acc = 1.")
+    return(invisible(NULL))
+  }
+
+  fda_model = fda(X, labels)
+  X_fda_full = project_to_fda(X, fda_model = fda_model)$X_fda
+
+  nplots = nrow(best_ok)
+  oldpar = par(no.readonly = TRUE); on.exit(par(oldpar))
+  par(mfrow = c(ceiling(nplots/2), 2), mar = c(4,4,3,1))
+
+  for (i in seq_len(nrow(best_ok))) {
+    m  = as.character(best_ok$metric[i])
+    r  = best_ok$n_components[i]
+    kk = best_ok$knn_k[i]
+
+    X_use = X_fda_full[, 1:r, drop = FALSE]
+
+    distances_fda = calculate_intra_inter_distances(X_use, labels, metric = m)
+
+    plot_intra_inter_distances(distances_fda)
+    title(main = paste0("FDA | ", m, " | acc=1 | k=", kk, " | comp=", r))
+  }
+
+  invisible(best_ok)
+}
+
+plot_fda_threshold_grid_mincomp(X, labels, results_fda_model)
+```
+
+In the previous plots we can see the all the metrics separate correctly
+the different instances since we can observe a big gap between the
+intra-distance clasess and the distance between external classes. In
+order to reduce the amount of possible false positives, we select the
+Manhattan distance as the metric to compute the distances between
+neighbors.
+
+```{r}
+
+best = get_min_components_per_metric_fda(
+  results_fda_model,
+  metrics = "manhattan"
+)
+
+r  = best$n_components[1]
+kk = best$knn_k[1]
+
+
+fda_model = fda(X, labels)
+X_fda_full = project_to_fda(X, fda_model = fda_model)$X_fda
+
+X_fda_use = X_fda_full[, 1:r, drop = FALSE]
+
+
+distances_fda = calculate_intra_inter_distances(
+  X_fda_use,
+  labels,
+  metric = "manhattan"
+)
+
+thr = plot_intra_inter_distances(
+  distances_fda,
+  label_thresholds = TRUE
+)
+
+title(main = paste0(
+  "FDA | manhattan | acc=1 | k=", kk,
+  " | r=", r,
+  " | thr(EER)=", round(thr$optimal$threshold, 4)
+))
+
+
+```
+
+From the two observed thresholds, we select the 0.0456 value because for classification tasks, it is usually better to having a model with false negatives than false positives. Therefore we select 0.0456 because is lower than 27.42
+
+## KNN using threshold
+
+```{r}
+knn_batch_predict_FDA_threshold = function(X_test, X_train, train_labels,
+                                           k = 1,
+                                           metric = "manhattan",
+                                           n_components = NULL,
+                                           threshold = Inf,
+                                           threads = 7,
+                                           perform_FDA = TRUE) {
+
+  if (perform_FDA) {
+
+    fda_model = fda(X_train, train_labels)
+
+    proj_train  = project_to_fda(X_train, fda_model = fda_model)
+    X_train_fda = proj_train$X_fda
+    pca_model   = proj_train$pca_model
+
+    X_test_fda  = project_to_fda(X_test, pca_model = pca_model, fda_model = fda_model)$X_fda
+
+    r_max = ncol(X_train_fda) 
+    r     = select_fda_components_k(n_components, r_max)
+
+    X_train_fda = X_train_fda[, 1:r, drop = FALSE]
+    X_test_fda  = X_test_fda[,  1:r, drop = FALSE]
+
+  } else {
+    X_train_fda = X_train
+    X_test_fda  = X_test
+  }
+
+  D_all = calculate_distance(X_test_fda, X_train_fda, metric = metric, threads = threads)
+
+  n_train = nrow(X_train_fda)
+  n_test  = nrow(X_test_fda)
+  D_test_train = D_all[(n_train + 1):(n_train + n_test), 1:n_train, drop = FALSE]
+
+  preds = apply(D_test_train, 1, function(d) {
+    nn   = order(d)[1:k]
+    dmin = d[nn[1]]
+    if (dmin > threshold) return(0)
+
+    labs = train_labels[nn]
+    as.numeric(names(which.max(table(labs))))
+  })
+
+  as.numeric(preds)
+}
+```
+
+For the cross-validation, we follow the same strategy as we did when
+doing the PCA. That is, we divide the data in 5 folds and in each fold,
+we only have 5 different persons, that is 30 images. Then, for every
+training interaction we exclude one of this folds to place some subjects
+only in the test set, thus evaluating its capacity to detect personas
+that has never seen.
+
+For the remaining subjects, we keep one image per subject in th test
+split and we use the rest for training. With this we try to find the
+best trade-off between the close-set and open-set detection ability of
+our model.
+
+```{r}
+neighbours = c(1, 3, 5)
+metrics    = c("manhattan")
+thr        = 27.42
+fda_components = 10:24
+
+grid_open_fda = expand.grid(
+  threshold = thr,
+  knn_k = neighbours,
+  metric = metrics,
+  n_components = fda_components,
+  stringsAsFactors = FALSE
+)
+
+params_open_fda = function(row) {
+  list(
+    k = row$knn_k,
+    metric = row$metric,
+    n_components = row$n_components,
+    threshold = row$threshold,
+    threads = 7,
+    perform_FDA = TRUE
+  )
+}
+
+results_fda_threshold = grid_search_open_set(
+  X, labels,
+  k_folds = 5,
+  grid = grid_open_fda,
+  predictor = knn_batch_predict_FDA_threshold,
+  params_builder = params_open_fda,
+  seed = 123
+)
+```
+
+```{r}
+# Guardar
+saveRDS(results_fda_threshold, file = "grid_search_fda_threshold_results.rds")
+
+# Cargar después
+results_fda_threshold = readRDS("grid_search_fda_threshold_results.rds")
+results_fda_threshold
+```
+
+```{r}
+proj_train = project_to_fda(X, fda_model = fda_model)
+cat("pca_model NULL? ", is.null(proj_train$pca_model), "\n")
+cat("X_train_fda dim: ", dim(proj_train$X_fda), "\n")
+```
+
+## Conclusions
+```{r}
+
+
+```
+
+In Part B, we implemented a facial recognition system based on Fisher
+Discriminant Analysis (FDA), which differs fundamentally from PCA by
+explicitly maximizing class separability rather than merely capturing
+variance. Our analysis reveals several important findings:
+
+**Closed-set Performance with Threshold:**
+
+The FDA+KNN classifier achieves an almost perfect accuracy (95%) with
+minimal components. The best configuration uses:
+
+-   Manhattan distance
+
+-   k=1 neighbor
+
+-   Only 10 discriminant components (out of maximum 24)
+
+This demonstrates FDA's superior discriminative power compared to PCA,
+as it achieves a better classification performance with significantly fewer
+dimensions than PCA.
+
+**Open-set Performance with Threshold:** 
+
+When evaluating the performance of the KNN algorithm that employs FDA in the open-set recognition, we observe that FDA outperforms PCA in more 2% points, thus achieving a better overall performance in the classification task. This suggests that FDA can easily get better performance when combined with KNN to classify faces over the same background. However, the choice between FDA and PCA depends on the specific requirements. While FDA excels when class labels are available and the goal is classification, PCA is more versatile for unsupervised tasks and when the number of classes is very large. The following table shows the final results:
+
+```{r}
+best_pca_open = results_pca_model_threshold[1,]
+best_fda_open = results_fda_threshold[1,]
+final_table <- data.frame(
+  Model = c("PCA + KNN + Threshold", "PCA + FDA + KNN + Threshold"),
+  Metric = c(as.character(best_pca_open$metric), as.character(best_fda_open$metric)),
+  k = c(best_pca_open$knn_k, best_fda_open$knn_k),
+
+  PCA_variance_threshold = c(best_pca_open$variance_threshold, 1.0),
+  FDA_n_components = c(NA, best_fda_open$n_components),
+
+  Threshold = c(best_pca_open$threshold, best_fda_open$threshold),
+
+  Known_Accuracy = c(best_pca_open$acc_known, best_fda_open$acc_known),
+  Unknown_Accuracy = c(best_pca_open$acc_unknown, best_fda_open$acc_unknown),
+  Overall_Accuracy = c(best_pca_open$overall, best_fda_open$overall)
+)
+
+final_table
+
+```
+
